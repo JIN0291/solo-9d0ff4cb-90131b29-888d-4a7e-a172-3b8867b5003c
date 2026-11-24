@@ -6,7 +6,7 @@ from array import array
 
 import pytest
 
-from memdry.memory import Allocator, OutOfSpace
+from memdry.memory import MOVE_CHUNK, Allocator, OutOfSpace
 
 
 def fill(alloc: Allocator, storage, value: float) -> None:
@@ -157,3 +157,59 @@ def test_layout_reports_views_and_free_gaps():
          "color": 1, "refs": 1, "views": []},
         {"kind": "free", "start": 2, "length": 8, "label": "空闲"},
     ]
+
+
+def test_compaction_move_overlap_keeps_every_element():
+    # The destination starts before the source and overlaps it, so a naive
+    # forward copy would overwrite source elements that have not been read yet.
+    for gap in (1, 2, MOVE_CHUNK - 1, MOVE_CHUNK, MOVE_CHUNK + 3):
+        length = 3 * MOVE_CHUNK + 7
+        alloc = Allocator(gap + length)
+        pad, _ = alloc.allocate(gap, "pad", 0)
+        block, _ = alloc.allocate(length, "block", 1)
+        expected = [float(i % 251) for i in range(length)]
+        alloc.buffer[block.offset : block.offset + length] = array("f", expected)
+        alloc.release(pad)
+        assert block.offset == gap
+        alloc.compact()
+        assert block.offset == 0
+        assert list(alloc.buffer[:length]) == expected
+        assert alloc.free_blocks == [[length, gap]]
+        assert alloc.move_staging_peak == MOVE_CHUNK
+
+
+def test_compaction_never_stages_more_than_one_chunk():
+    length = 8 * MOVE_CHUNK
+    alloc = Allocator(length + 3)
+    pad, _ = alloc.allocate(3, "pad", 0)
+    block, _ = alloc.allocate(length, "block", 1)
+    alloc.buffer[block.offset : block.offset + length] = array(
+        "f", [1.5] * length
+    )
+    alloc.release(pad)
+    alloc.compact()
+    assert alloc.move_staging_peak == MOVE_CHUNK
+    assert values_of(alloc, block) == [1.5] * length
+    # Nothing proportional to the tensor length was needed: the staging bound
+    # holds for a short tensor too.
+    small = Allocator(4)
+    pad, _ = small.allocate(1, "pad", 0)
+    tiny, _ = small.allocate(1, "tiny", 1)
+    small.release(pad)
+    small.compact()
+    assert small.move_staging_peak == 1
+
+
+def test_buffered_move_handles_both_overlap_directions():
+    alloc = Allocator(4 * MOVE_CHUNK + 16)
+    length = 2 * MOVE_CHUNK + 5
+    expected = [float(i) for i in range(length)]
+    alloc.buffer[100 : 100 + length] = array("f", expected)
+    alloc._move(96, 100, length)  # destination before source
+    assert list(alloc.buffer[96 : 96 + length]) == expected
+    expected = [float(i % 97) for i in range(length)]
+    alloc.buffer[100 : 100 + length] = array("f", expected)
+    alloc._move(104, 100, length)  # destination after source
+    assert list(alloc.buffer[104 : 104 + length]) == expected
+    assert alloc.move_staging_peak == MOVE_CHUNK
+

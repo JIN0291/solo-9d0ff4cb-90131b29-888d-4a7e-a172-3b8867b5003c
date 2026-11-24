@@ -21,6 +21,19 @@
       ops: "c = add(a, b)",
       outputs: "c",
     },
+    overlap: (function () {
+      // A long input plus a slice view: relu(X) needs one contiguous span, so
+      // the allocator slides X (and the view inside it) from offset 5 to 0,
+      // where source and destination overlap.
+      var values = [];
+      for (var i = 0; i < 600; i++) values.push(String((i % 7) - 3));
+      return {
+        capacity: "1207",
+        inputs: "pad: 9, -3, 4, -1, 2\nX: " + values.join(", "),
+        ops: "v = slice(X, 1, 5)\nk = relu(pad)\nr = relu(X)",
+        outputs: "X, v, k, r",
+      };
+    })(),
   };
 
   var PALETTE = [
@@ -423,7 +436,8 @@
         events.appendChild(
           el("span", "ev compact",
             "整理：搬移 " + c.moved + " 块 / " + c.moved_elements +
-            " 元素，最大连续空闲 " + c.before_largest + " → " + c.after_largest)
+            " 元素，最大连续空闲 " + c.before_largest + " → " + c.after_largest +
+            "（分块暂存 " + c.staging_elements + " 元素）")
         );
       }
       if (events.children.length) main.appendChild(events);

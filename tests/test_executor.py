@@ -2,12 +2,43 @@
 
 from __future__ import annotations
 
-from memdry.memory import execute_plan
+import gc
+import tracemalloc
+
+from memdry.memory import MOVE_CHUNK, Executor, execute_plan
 from memdry.model import parse_plan
 
 
 def run(payload: dict) -> dict:
     return execute_plan(parse_plan(payload))
+
+
+def op_transient_peak(length: int, kind: str) -> int:
+    """Extra bytes allocated while running one elementwise op (not its inputs)."""
+    values = ", ".join("1.5" for _ in range(length))
+    if kind == "add":
+        inputs, ops = f"a: {values}\nb: {values}", "s = add(a, b)"
+    else:
+        inputs, ops = f"a: {values}", "s = relu(a)"
+    plan = parse_plan(
+        {
+            "capacity": str(3 * length + 8),
+            "inputs": inputs,
+            "ops": ops,
+            "outputs": "s",
+        }
+    )
+    executor = Executor(plan)
+    executor._run_inputs()
+    gc.collect()
+    tracemalloc.start()
+    baseline = tracemalloc.get_traced_memory()[0]
+    tracemalloc.reset_peak()
+    executor._run_ops()
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert executor.handles["s"].released is False
+    return peak - baseline
 
 
 def test_add_and_relu_use_independent_contiguous_spans():
@@ -245,7 +276,63 @@ def test_slice_of_slice_and_negative_indices():
     assert result["outputs"][0]["offset"] == 3
 
 
-def test_float32_rounding_and_overflow_are_exposed():
+def test_elementwise_temp_stays_bounded_for_long_and_short_tensors():
+    # Results still live in their own contiguous span; the only transient
+    # allocation is a small fixed working set, so the peak does not grow with
+    # tensor length.
+    short = op_transient_peak(16, "add")
+    long = op_transient_peak(4096, "add")
+    assert long < short + 8192
+    assert op_transient_peak(4096, "relu") < op_transient_peak(16, "relu") + 8192
+
+
+def test_compaction_of_a_large_sliced_storage_moves_in_place_correctly():
+    big = [(i % 11) - 5 for i in range(600)]
+    twelve = list(range(1, 13))
+    payload = {
+        "capacity": "1010",
+        "inputs": (
+            "pad: 1, 2, 3, 4\n"
+            "big: " + ", ".join(map(str, big)) + "\n"
+            "q: 6, 7, 8, 9\n"
+            "t: " + ", ".join(map(str, twelve)) + "\n"
+            "w: 8, 9"
+        ),
+        "ops": (
+            "v = slice(big, 1, 5)\n"
+            "a = add(pad, q)\n"
+            "pin = relu(t)\n"
+            "u = slice(big, 10, 400)\n"
+            "r = relu(u)\n"
+            "s = relu(v)"
+        ),
+        "outputs": "big, v, r, s, pin",
+    }
+    result = run(payload)
+    assert result["ok"]
+    assert result["stats"]["compactions"] == 1
+    assert result["stats"]["move_staging_peak"] <= MOVE_CHUNK
+    outputs = {out["name"]: out for out in result["outputs"]}
+    # big's storage slides from offset 4 to 0, overlapping its old span, and
+    # the view defined before the move still points inside it.
+    assert outputs["big"]["offset"] == 0
+    assert [float(v) for v in outputs["big"]["values"]] == [float(v) for v in big]
+    assert [float(v) for v in outputs["v"]["values"]] == [
+        float(v) for v in big[1:5]
+    ]
+    assert outputs["v"]["offset"] == 1
+    assert [float(v) for v in outputs["r"]["values"]] == [
+        float(max(v, 0)) for v in big[10:400]
+    ]
+    assert [float(v) for v in outputs["s"]["values"]] == [
+        float(max(v, 0)) for v in big[1:5]
+    ]
+    assert [float(v) for v in outputs["pin"]["values"]] == [float(v) for v in twelve]
+    # The post-move slice reads the relocated storage, not stale bytes.
+    r_step = next(step for step in result["steps"] if step["compaction"])
+    assert r_step["title"].startswith("执行 r = relu")
+    assert r_step["compaction"]["moved_elements"] == 612
+
     result = run(
         {
             "capacity": "8",

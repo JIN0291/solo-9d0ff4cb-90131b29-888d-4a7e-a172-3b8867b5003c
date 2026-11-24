@@ -2,8 +2,13 @@
 
 The whole run uses one ``array('f')`` of ``capacity`` elements.  Every tensor
 (input, intermediate, output) lives in that buffer.  ``add`` and ``relu``
-allocate a fresh contiguous span for their result; ``slice`` creates a view
-that shares the source's whole storage block, so it costs no extra elements.
+allocate a fresh contiguous span for their result and write it element by
+element straight into the buffer; ``slice`` creates a view that shares the
+source's whole storage block, so it costs no extra elements.
+
+Fragmentation handling and compaction also work inside the buffer: moves use
+one fixed-size chunk of staging (``MOVE_CHUNK`` elements), so the temporary
+memory outside the buffer never scales with tensor length or capacity.
 
 If a request does not fit but the *total* free space is large enough, the
 allocator compacts live blocks towards the start of the buffer (moving the
@@ -22,6 +27,11 @@ from dataclasses import dataclass
 from .model import Plan, fmt_value
 
 PALETTE_SIZE = 8
+
+# Compaction moves bytes inside the fixed buffer in chunks of this many
+# elements.  The only out-of-buffer staging is one chunk, so it stays bounded
+# (MOVE_CHUNK * sizeof(float32)) regardless of tensor length or capacity.
+MOVE_CHUNK = 256
 
 
 class OutOfSpace(Exception):
@@ -87,6 +97,9 @@ class Allocator:
         self.compactions = 0
         self.moved_elements = 0
         self.allocations = 0
+        # Largest staging chunk ever allocated for an in-buffer move; bounded
+        # by MOVE_CHUNK elements, independent of tensor length and capacity.
+        self.move_staging_peak = 0
 
     # -- inspection ---------------------------------------------------------
     def total_free(self) -> int:
@@ -179,18 +192,44 @@ class Allocator:
                 return index
         return None
 
+    def _move(self, dst: int, src: int, length: int) -> int:
+        """Move *length* elements inside the buffer, allowing overlap.
+
+        The copy is staged in chunks of at most ``MOVE_CHUNK`` elements, so
+        the temporary memory stays bounded no matter how long the tensor is.
+        Front-to-back moves read a chunk before writing it, and all writes
+        land below the next unread source chunk; back-to-front moves go in
+        descending order.  Either way the source is never overwritten before
+        it has been read.  Returns the largest staging chunk used.
+        """
+        if dst == src or length <= 0:
+            return 0
+        chunk = min(length, MOVE_CHUNK)
+        self.move_staging_peak = max(self.move_staging_peak, chunk)
+        staging = array("f", [0.0]) * chunk
+        if dst < src:
+            bases = range(0, length, MOVE_CHUNK)
+        else:
+            bases = range(((length - 1) // MOVE_CHUNK) * MOVE_CHUNK, -1, -MOVE_CHUNK)
+        for base in bases:
+            count = min(MOVE_CHUNK, length - base)
+            staging[:count] = self.buffer[src + base : src + base + count]
+            self.buffer[dst + base : dst + base + count] = staging[:count]
+        return chunk
+
     def compact(self) -> dict:
         """Move live blocks to the front, in place, preserving their contents."""
         live = self.live_storages()
         before_largest = self.largest_free()
         moved = 0
         moved_elements = 0
+        staging_elements = 0
         cursor = 0
         for storage in live:
             if storage.offset != cursor:
-                self.buffer[cursor : cursor + storage.length] = self.buffer[
-                    storage.offset : storage.offset + storage.length
-                ]
+                staging_elements = max(
+                    staging_elements, self._move(cursor, storage.offset, storage.length)
+                )
                 storage.offset = cursor
                 moved += 1
                 moved_elements += storage.length
@@ -204,6 +243,7 @@ class Allocator:
             "storage_count": len(live),
             "moved": moved,
             "moved_elements": moved_elements,
+            "staging_elements": staging_elements,
             "before_largest": before_largest,
             "after_largest": self.largest_free(),
             "after_free": self.total_free(),
@@ -267,9 +307,13 @@ class Executor:
         start = handle.storage.offset + handle.offset
         return list(self.alloc.buffer[start : start + handle.length])
 
-    def _store(self, handle: TensorHandle, values: list[float]) -> None:
+    def _store(self, handle: TensorHandle, values) -> None:
+        """Write values into the handle's span in bounded chunks."""
         start = handle.storage.offset + handle.offset
-        self.alloc.buffer[start : start + handle.length] = array("f", values)
+        for base in range(0, handle.length, MOVE_CHUNK):
+            chunk = values[base : base + MOVE_CHUNK]
+            end = start + base
+            self.alloc.buffer[end : end + len(chunk)] = array("f", chunk)
 
     def _step(
         self,
@@ -362,7 +406,7 @@ class Executor:
                 role="input",
                 color=color,
             )
-            self._store(handle, list(spec.values))
+            self._store(handle, spec.values)
             self.handles[spec.name] = handle
             freed = []
             task = self._release_now_if_dead(spec.name)
@@ -462,20 +506,29 @@ class Executor:
             color=color,
         )
         if op.kind == "add":
-            left = self._buffered_values(self.handles[op.operands[0]])
-            right = self._buffered_values(self.handles[op.operands[1]])
-            values = []
-            for a, b in zip(left, right):
-                result = _round_f32(a + b)
+            left = self.handles[op.operands[0]]
+            right = self.handles[op.operands[1]]
+            lstart = left.storage.offset + left.offset
+            rstart = right.storage.offset + right.offset
+            buffer = self.alloc.buffer
+            for position in range(op.length):
+                result = _round_f32(buffer[lstart + position] + buffer[rstart + position])
                 if math.isinf(result):
                     self.overflow_values += 1
-                values.append(result)
+                buffer[storage.offset + position] = result
             detail = "逐项相加，结果为独立的连续空间"
         else:  # relu
-            source_values = self._buffered_values(self.handles[op.operands[0]])
-            values = [value if value > 0 else 0.0 for value in source_values]
+            source = self.handles[op.operands[0]]
+            sstart = source.storage.offset + source.offset
+            buffer = self.alloc.buffer
+            for position in range(op.length):
+                value = buffer[sstart + position]
+                buffer[storage.offset + position] = value if value > 0 else 0.0
             detail = "逐项 ReLU（max(0, x)），结果为独立的连续空间"
-        self._store(handle, values)
+        sample = [
+            fmt_value(self.alloc.buffer[storage.offset + position])
+            for position in range(min(8, op.length))
+        ]
         self.handles[op.name] = handle
         freed = []
         for operand in dict.fromkeys(op.operands):
@@ -485,7 +538,7 @@ class Executor:
         task = self._release_now_if_dead(op.name)
         if task:
             freed.append(task)
-        action["sample"] = [fmt_value(value) for value in values[:8]]
+        action["sample"] = sample
         self._step(
             f"执行 {op.name} = {op.kind}({', '.join(op.operands)})",
             detail,
@@ -575,6 +628,7 @@ class Executor:
                 "free_total": self.alloc.total_free(),
                 "largest_free": self.alloc.largest_free(),
                 "overflow_values": self.overflow_values,
+                "move_staging_peak": self.alloc.move_staging_peak,
             },
             "layout": self.alloc.layout(self.handles),
             "warnings": self.warnings,
